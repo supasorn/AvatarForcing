@@ -73,8 +73,8 @@ class DataProcessor:
 
 
     def preprocess(self, avatar_ref_path: str, avatar_audio_path: str, user_audio_path: str, user_video_path: str) -> dict:
-        max_len    = int(30 * self.fps)            # maximum 30 seconds
-        max_len_sr = int(30 * self.sampling_rate)  # maximum 30 seconds
+        max_len    = int(300 * self.fps)            # maximum 5 minutes
+        max_len_sr = int(300 * self.sampling_rate)  # maximum 5 minutes
 
         if os.path.exists(user_audio_path):
             user_a = self.default_aud_loader(user_audio_path)[:max_len_sr].unsqueeze(0)
@@ -177,14 +177,16 @@ class InferenceAgent:
     def save_video(self, vid_target_recon:torch.Tensor, video_path:str, audio_path:str) -> str:
         with tempfile.NamedTemporaryFile(suffix='.mp4', delete = False) as temp_video:
             temp_filename = temp_video.name
-            vid = vid_target_recon.permute(0, 2, 3, 1)
-            vid = vid.detach().clamp(-1, 1).cpu()
-            vid = ((vid - vid.min()) / (vid.max() - vid.min()) * 255).type('torch.ByteTensor')
+            vid = vid_target_recon.permute(0, 2, 3, 1).detach().cpu()
+            vid.clamp_(-1, 1)
+            vmin, vmax = vid.min(), vid.max()
+            vid.sub_(vmin).div_(vmax - vmin).mul_(255)
+            vid = vid.type('torch.ByteTensor')
             torchvision.io.write_video(temp_filename, vid, fps=self.opt.fps)			
             
             if audio_path is not None: # add audio to video
                 with open(os.devnull, 'wb') as f:
-                    command =  "ffmpeg -y -i {} -i {} -shortest -vcodec h264 -acodec mp2 {}".format(temp_filename, audio_path, video_path)
+                    command =  "ffmpeg -y -i {} -i {} -shortest -vcodec h264 -acodec aac {}".format(temp_filename, audio_path, video_path)
                     subprocess.call(command, shell=True, stdout=f, stderr=f)
 
                 if os.path.exists(video_path):

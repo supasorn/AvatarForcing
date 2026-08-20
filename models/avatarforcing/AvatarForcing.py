@@ -130,11 +130,11 @@ class AvatarForcing(BaseDiffusionModel):
         T = r_d.shape[1]
         B = r_d.shape[0]
         block_size = self.num_frames_per_block
-        d_hat_blocks = []
+        d_hat = None  # preallocated once we know the per-frame shape, and filled in place
         s_r = s_r.unsqueeze(1)
-        
+
         s_r_feats_expanded = [f.repeat_interleave(block_size, dim=0) for f in s_r_feats]
-        
+
         for block_idx in range(0, T, block_size):
             block_end = min(block_idx + block_size, T)
             block_len = block_end - block_idx
@@ -154,9 +154,11 @@ class AvatarForcing(BaseDiffusionModel):
             img_block = img_block.reshape(B, block_size, *img_block.shape[1:])
             
             if needs_padding: img_block = img_block[:, :block_len]
-            d_hat_blocks.append(img_block)
+            img_block = img_block.squeeze(0).cpu()  # [block_len, C, H, W]
 
-        d_hat = torch.cat(d_hat_blocks, dim=1).squeeze()
+            if d_hat is None:
+                d_hat = torch.empty((T, *img_block.shape[1:]), dtype=img_block.dtype)
+            d_hat[block_idx:block_end] = img_block
 
         return {'d_hat': d_hat}
 
@@ -197,6 +199,7 @@ class AvatarForcing(BaseDiffusionModel):
         """Initialize KV cache with shape (B*3, H, L, D) for batched CFG."""
         self.cache_len = self.num_frames_for_clip - self.num_frames_per_block
         self.cross_cache_len = self.opt.attention_window  # 2
+        self.rope_origin = 0
         kv_cache = []
         head_dim = self.opt.dim_h // self.opt.num_heads
         for _ in range(self.opt.transformer_depth):
@@ -208,6 +211,31 @@ class AvatarForcing(BaseDiffusionModel):
                 "v": torch.zeros((batch_size * 3, self.opt.num_heads, self.cross_cache_len, head_dim), dtype=dtype, device=device)}
             kv_cache.append((self_kv_cache_dict, cross_kv_cache_dict))
         self.kv_cache = kv_cache # list
+
+
+    @torch.inference_mode()
+    def rebase_self_attn_rope(self, shift: int) -> None:
+        """
+        Self-attention only ever looks back `cache_len` frames (a fixed-size
+        window that slides forward with the video), but its RoPE positions
+        were keyed off the true, ever-growing frame index, so long videos
+        eventually exceed the precomputed freqs_cis table. Since rotations
+        compose (R(p) * R(-shift) = R(p - shift)), re-rotating every cached
+        key by -shift is exactly equivalent to having computed it at
+        position (p - shift) in the first place — so this keeps the RoPE
+        axis bounded to the window size, independent of true video length,
+        without changing any attention score. Values carry no positional
+        info under RoPE, so only `k` needs correction.
+        """
+        for layer_idx, (self_kv_cache, _) in enumerate(self.kv_cache):
+            freqs_cis = self.flow_transformer.blocks[layer_idx].attn.freqs_cis
+            correction = torch.conj(freqs_cis[shift]).view(1, 1, 1, -1)
+
+            k = self_kv_cache["k"]
+            B, H, L, D = k.shape
+            k_complex = torch.view_as_complex(k.float().reshape(B, H, L, D // 2, 2))
+            k_rebased = torch.view_as_real(k_complex * correction).flatten(3)
+            self_kv_cache["k"] = k_rebased.type_as(k)
 
 
     @torch.inference_mode()
@@ -326,7 +354,15 @@ class AvatarForcing(BaseDiffusionModel):
         # Computing the subsequent blocks
         if T - self.num_frames_for_clip > 0:
             for t in range(self.num_frames_for_clip, T, self.num_frames_per_block):
-                start_pos = t - 2 if use_kv_cache else t - (self.num_frames_for_clip - self.num_frames_per_block)
+                if use_kv_cache:
+                    start_pos = (t - 2) - self.rope_origin
+                    shift = start_pos - (self.cache_len - 2)
+                    if shift > 0:
+                        self.rebase_self_attn_rope(shift)
+                        self.rope_origin += shift
+                        start_pos -= shift
+                else:
+                    start_pos = t - (self.num_frames_for_clip - self.num_frames_per_block)
 
                 ss_idx, ee_idx = t, t + self.num_frames_per_block
                 s_idx, e_idx   = ss_idx * self.samples_per_frame, ee_idx * self.samples_per_frame

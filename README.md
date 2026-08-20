@@ -84,13 +84,13 @@ The outputs will be the frames of input user video and its audio. This script co
 ### Inference
 
 ```bash
-CUDA_VISIBLE_DEVICES=XX python inference.py \ 
-        --input_image_path data/rumi.jpg \ 
-        --avatar_audio_path data/avatar.wav \ 
-        --user_audio_path data/user.wav \ 
-        --user_video_path data/user/ \ 
-        --a_cfg_scale 2 \ 
-        --u_cfg_scale 1 \ 
+CUDA_VISIBLE_DEVICES=XX python inference.py \
+        --avatar_ref_path data/rumi.jpg \
+        --avatar_audio_path data/avatar.wav \
+        --user_audio_path data/user.wav \
+        --user_video_path data/user/ \
+        --a_cfg_scale 2 \
+        --u_cfg_scale 1 \
         --nfe 10
 ```
 
